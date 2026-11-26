@@ -1,0 +1,315 @@
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+
+const TRAIN: &str = "x,z,y1,y2
+-1,-1,5,2.625
+-1,1,-1,3.375
+1,-1,9,0.375
+1,1,3,1.625
+0,0,4,2
+2,1,5,0.75
+";
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("formula-learning-{}-{name}", std::process::id()));
+        fs::create_dir(&path).expect("create isolated test directory");
+        Self(path)
+    }
+
+    fn write(&self, name: &str, data: &str) {
+        fs::write(self.0.join(name), data).expect("write fixture");
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cli(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_formula-learning"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("launch formula-learning")
+}
+
+fn success(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("UTF-8 result")
+}
+
+fn failure(output: Output, message: &str) {
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(message), "{stderr}");
+}
+
+fn fit(dir: &Path) -> String {
+    success(cli(
+        dir,
+        &[
+            "fit",
+            "--train",
+            "train.csv",
+            "--inputs",
+            "x,z",
+            "--outputs",
+            "y1,y2",
+            "--out",
+            "base.json",
+        ],
+    ))
+}
+
+fn extend(dir: &Path, model: &str, product: &str, out: &str) -> Output {
+    cli(
+        dir,
+        &[
+            "extend",
+            "--model",
+            model,
+            "--train",
+            "train.csv",
+            "--product",
+            product,
+            "--out",
+            out,
+        ],
+    )
+}
+
+fn evaluate(dir: &Path, model: &str) -> Output {
+    cli(
+        dir,
+        &["evaluate", "--model", model, "--data", "holdout.csv"],
+    )
+}
+
+fn predictions(csv: &str) -> Vec<(f64, f64)> {
+    let mut reader = csv::Reader::from_reader(csv.as_bytes());
+    assert!(reader.headers().unwrap().iter().eq(["y1", "y2"]));
+    reader.deserialize().map(|row| row.unwrap()).collect()
+}
+
+#[test]
+fn cli_fits_and_replays_two_outputs() {
+    let output = Command::new(env!("CARGO_BIN_EXE_formula-learning"))
+        .arg("smoke")
+        .output()
+        .expect("launch formula-learning");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 smoke result");
+    assert!(stdout.contains("Smoke test passed"), "{stdout}");
+}
+
+#[test]
+fn cli_extends_saved_formula_and_refits_existing_terms() {
+    let dir = TestDir::new("extend");
+    dir.write("train.csv", TRAIN);
+    dir.write("holdout.csv", "z,x\n-2,0.5\n2,-0.5\n");
+
+    fit(&dir.0);
+    let base_file = fs::read(dir.0.join("base.json")).unwrap();
+    let baseline = predictions(&success(evaluate(&dir.0, "base.json")));
+    assert!((baseline[0].1 - 0.375).abs() > 0.01);
+    failure(
+        extend(&dir.0, "base.json", "x*z", "base.json"),
+        "cannot save new formula",
+    );
+
+    let equations = success(extend(&dir.0, "base.json", "x*z", "extended.json"));
+    assert!(equations.contains("y2 =") && equations.contains(" * x * z"));
+    assert_eq!(fs::read(dir.0.join("base.json")).unwrap(), base_file);
+    fs::remove_file(dir.0.join("train.csv")).unwrap();
+
+    let actual = predictions(&success(evaluate(&dir.0, "extended.json")));
+    assert_eq!(actual.len(), 2);
+    for (a, b) in actual.into_iter().zip([(11.0, 0.375), (-3.0, 3.375)]) {
+        assert!(((a.0 - b.0) / b.0).abs() < 1e-9, "{a:?} != {b:?}");
+        assert!(((a.1 - b.1) / b.1).abs() < 1e-9, "{a:?} != {b:?}");
+    }
+}
+
+#[test]
+fn cli_rejects_redundant_extensions_and_invalid_models() {
+    let dir = TestDir::new("invalid");
+    dir.write("train.csv", TRAIN);
+    dir.write("holdout.csv", "x,z\n1,1\n");
+    fit(&dir.0);
+    success(extend(&dir.0, "base.json", "x*z", "extended.json"));
+    failure(
+        extend(&dir.0, "extended.json", "z*x", "rejected.json"),
+        "already in the formula",
+    );
+
+    dir.write(
+        "train.csv",
+        "x,z,y1,y2\n0,0,0,0\n0,1,1,2\n1,0,1,2\n1,1,2,4\n",
+    );
+    failure(
+        extend(&dir.0, "base.json", "x*x", "rejected.json"),
+        "rank deficient",
+    );
+    assert!(!dir.0.join("rejected.json").exists());
+
+    let saved = fs::read(dir.0.join("extended.json")).unwrap();
+    let mut model: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    model["spec"]["terms"][3]["right"] = serde_json::json!(99);
+    dir.write("malformed.json", &model.to_string());
+    failure(
+        evaluate(&dir.0, "malformed.json"),
+        "invalid or repeated formula term",
+    );
+}
+
+#[test]
+fn cli_fits_tsv_extends_jsonl_and_outputs_json() {
+    let dir = TestDir::new("formats");
+    dir.write("train.TSV", &TRAIN.replace(',', "\t"));
+    success(cli(
+        &dir.0,
+        &[
+            "fit",
+            "--train",
+            "train.TSV",
+            "--inputs",
+            "x,z",
+            "--outputs",
+            "y1,y2",
+            "--out",
+            "base.json",
+        ],
+    ));
+    let records: String = csv::Reader::from_reader(TRAIN.as_bytes())
+        .deserialize::<std::collections::BTreeMap<String, f64>>()
+        .map(|row| format!("{}\n", serde_json::to_string(&row.unwrap()).unwrap()))
+        .collect();
+    dir.write("training.ndjson", &records);
+    let equations = success(cli(
+        &dir.0,
+        &[
+            "extend",
+            "--model",
+            "base.json",
+            "--train",
+            "training.ndjson",
+            "--product",
+            "x*z",
+            "--out",
+            "extended.json",
+        ],
+    ));
+    assert_eq!(
+        success(cli(&dir.0, &["inspect", "--model", "extended.json"])),
+        equations
+    );
+    dir.write(
+        "holdout.json",
+        r#"[{"z":-2,"x":0.5,"ignored":null},{"x":-0.5,"z":2}]"#,
+    );
+    let args = [
+        "evaluate",
+        "--model",
+        "extended.json",
+        "--data",
+        "holdout.json",
+        "--out",
+        "predictions.json",
+    ];
+    assert!(success(cli(&dir.0, &args)).is_empty());
+    let output = fs::read(dir.0.join("predictions.json")).unwrap();
+    let rows: Vec<std::collections::BTreeMap<String, f64>> =
+        serde_json::from_slice(&output).unwrap();
+    assert_eq!(rows.len(), 2);
+    for (row, (y1, y2)) in rows.iter().zip([(11.0, 0.375), (-3.0, 3.375)]) {
+        assert_eq!(row.len(), 2);
+        assert!((row["y1"] - y1).abs() < 1e-9);
+        assert!((row["y2"] - y2).abs() < 1e-9);
+    }
+    failure(cli(&dir.0, &args), "cannot create prediction file");
+    assert_eq!(fs::read(dir.0.join("predictions.json")).unwrap(), output);
+}
+
+#[test]
+fn cli_streams_jsonl_and_reports_bad_fields() {
+    let dir = TestDir::new("streams");
+    dir.write("train.csv", TRAIN);
+    fit(&dir.0);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_formula-learning"))
+        .current_dir(&dir.0)
+        .args([
+            "evaluate",
+            "--model",
+            "base.json",
+            "--data",
+            "-",
+            "--input-format",
+            "jsonl",
+            "--output-format",
+            "tsv",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"\n{\"x\":0.5,\"z\":-2}\n")
+        .unwrap();
+    let stdout = success(child.wait_with_output().unwrap());
+    let mut tsv = csv::ReaderBuilder::new()
+        .delimiter(b'\t')
+        .from_reader(stdout.as_bytes());
+    assert!(tsv.headers().unwrap().iter().eq(["y1", "y2"]));
+    let output: Vec<(f64, f64)> = tsv.deserialize().map(|row| row.unwrap()).collect();
+    dir.write("holdout.csv", "x,z\n0.5,-2\n");
+    assert_eq!(output, predictions(&success(evaluate(&dir.0, "base.json"))));
+
+    let jsonl = success(cli(
+        &dir.0,
+        &[
+            "evaluate",
+            "--model",
+            "base.json",
+            "--data",
+            "holdout.csv",
+            "--output-format",
+            "jsonl",
+        ],
+    ));
+    assert_eq!(jsonl.lines().count(), 1);
+    let record: serde_json::Value = serde_json::from_str(&jsonl).unwrap();
+    assert_eq!(record["y1"].as_f64(), Some(output[0].0));
+    assert_eq!(record["y2"].as_f64(), Some(output[0].1));
+
+    dir.write("bad.jsonl", "\n{\"x\":null,\"z\":1}\n");
+    failure(
+        cli(
+            &dir.0,
+            &["evaluate", "--model", "base.json", "--data", "bad.jsonl"],
+        ),
+        "line 2: column \"x\": expected a finite JSON number",
+    );
+}

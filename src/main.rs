@@ -1,0 +1,202 @@
+mod data;
+mod formula;
+mod learning;
+mod smoke;
+
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, BufRead, BufReader, BufWriter, Write},
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+use clap::{Args, Parser, Subcommand};
+
+use data::{Format, rows, write_rows};
+use formula::{Formula, FormulaSpec, Result};
+
+#[derive(Parser)]
+#[command(version, about = "Learn explicit formulas from numerical data")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct Training {
+    /// Full training data; '-' reads stdin.
+    #[arg(long)]
+    train: PathBuf,
+    /// Override format inferred from the training path.
+    #[arg(long, value_enum)]
+    input_format: Option<Format>,
+    /// Save the model as JSON to a new file.
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Fit and replay a synthetic two-output formula on the CPU.
+    Smoke,
+    /// Fit an intercept and the named input columns to one or more outputs.
+    Fit {
+        #[command(flatten)]
+        training: Training,
+        #[arg(long, value_delimiter = ',', required = true)]
+        inputs: Vec<String>,
+        #[arg(long, value_delimiter = ',', required = true)]
+        outputs: Vec<String>,
+    },
+    /// Add products (including squares) and refit all coefficients.
+    Extend {
+        #[arg(long)]
+        model: PathBuf,
+        #[command(flatten)]
+        training: Training,
+        /// Product of two input names, e.g. x*z or x*x. Repeat for more terms.
+        #[arg(long, required = true)]
+        product: Vec<String>,
+    },
+    /// Load a formula and write predictions (CSV on stdout by default).
+    Evaluate {
+        #[arg(long)]
+        model: PathBuf,
+        /// Input data path; '-' reads stdin.
+        #[arg(long)]
+        data: PathBuf,
+        /// Override format inferred from the input path.
+        #[arg(long, value_enum)]
+        input_format: Option<Format>,
+        /// Write predictions to a new file instead of stdout.
+        #[arg(long, default_value = "-")]
+        out: PathBuf,
+        /// Override format inferred from the output path.
+        #[arg(long, value_enum)]
+        output_format: Option<Format>,
+    },
+    /// Print the equations from a saved JSON formula.
+    Inspect {
+        #[arg(long)]
+        model: PathBuf,
+    },
+}
+
+fn open(path: &Path) -> Result<File> {
+    File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()).into())
+}
+
+fn load_model(path: &Path) -> Result<Formula> {
+    Formula::from_json(BufReader::new(open(path)?))
+        .map_err(|error| format!("invalid formula at {}: {error}", path.display()).into())
+}
+
+fn data_reader(path: &Path) -> Result<Box<dyn BufRead>> {
+    if path == Path::new("-") {
+        Ok(Box::new(io::stdin().lock()))
+    } else {
+        Ok(Box::new(BufReader::new(open(path)?)))
+    }
+}
+
+fn new_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+fn fit_and_save(spec: FormulaSpec, training: Training) -> Result<()> {
+    let Training {
+        train,
+        input_format,
+        out,
+    } = training;
+    let format = Format::resolve(input_format, &train)?;
+    let formula = learning::fit(spec, data_reader(&train)?, format)
+        .map_err(|error| format!("cannot fit {}: {error}", train.display()))?;
+    let json = formula.to_json()?;
+    new_file(&out)
+        .and_then(|mut file| writeln!(file, "{json}"))
+        .map_err(|error| format!("cannot save new formula at {}: {error}", out.display()))?;
+    print_equations(&formula)
+}
+
+fn print_equations(formula: &Formula) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    for equation in formula.equations() {
+        writeln!(stdout, "{equation}")?;
+    }
+    Ok(())
+}
+
+fn run(command: Command) -> Result<()> {
+    match command {
+        Command::Smoke => {
+            let error = smoke::run()?;
+            writeln!(
+                io::stdout().lock(),
+                "Smoke test passed: maximum relative L2 error {error:.3e}"
+            )?;
+            Ok(())
+        }
+        Command::Fit {
+            training,
+            inputs,
+            outputs,
+        } => fit_and_save(FormulaSpec::linear(inputs, outputs)?, training),
+        Command::Extend {
+            model,
+            training,
+            product,
+        } => {
+            let mut spec = load_model(&model)?.spec().clone();
+            for term in product {
+                spec.add_product(&term)?;
+            }
+            fit_and_save(spec, training)
+        }
+        Command::Evaluate {
+            model,
+            data,
+            input_format,
+            out,
+            output_format,
+        } => {
+            let formula = load_model(&model)?;
+            let input_format = Format::resolve(input_format, &data)?;
+            let output_format = Format::resolve(output_format, &out)?;
+            let predictions = rows(data_reader(&data)?, input_format, formula.spec().inputs())?
+                .enumerate()
+                .map(|(index, row)| {
+                    formula
+                        .predict(&row?)
+                        .map_err(|error| format!("data row {}: {error}", index + 1).into())
+                });
+            let writer: Box<dyn Write> = if out == Path::new("-") {
+                Box::new(io::stdout().lock())
+            } else {
+                Box::new(BufWriter::new(new_file(&out).map_err(|error| {
+                    format!("cannot create prediction file {}: {error}", out.display())
+                })?))
+            };
+            write_rows(writer, output_format, formula.spec().outputs(), predictions)
+        }
+        Command::Inspect { model } => print_equations(&load_model(&model)?),
+    }
+}
+
+fn main() -> ExitCode {
+    let command = Cli::parse().command;
+    let label = match &command {
+        Command::Smoke => "Smoke test",
+        Command::Fit { .. } => "Fit",
+        Command::Extend { .. } => "Extend",
+        Command::Evaluate { .. } => "Evaluate",
+        Command::Inspect { .. } => "Inspect",
+    };
+    match run(command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{label} failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
