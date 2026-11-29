@@ -80,6 +80,32 @@ enum Command {
         #[arg(long)]
         model: PathBuf,
     },
+    /// Report per-output RMSE and MAE as JSON on labeled data.
+    Score {
+        #[arg(long)]
+        model: PathBuf,
+        /// Labeled data path; '-' reads stdin.
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long, value_enum)]
+        input_format: Option<Format>,
+    },
+    /// Recommend at most one new product using separate labeled validation data.
+    Suggest {
+        /// Saved formula defining the starting terms; coefficients are refit.
+        #[arg(long)]
+        model: PathBuf,
+        /// Labeled training file.
+        #[arg(long)]
+        train: PathBuf,
+        #[arg(long, value_enum)]
+        input_format: Option<Format>,
+        /// Separate labeled validation file, not the final test set.
+        #[arg(long)]
+        validation: PathBuf,
+        #[arg(long, value_enum)]
+        validation_format: Option<Format>,
+    },
 }
 
 fn open(path: &Path) -> Result<File> {
@@ -124,6 +150,13 @@ fn print_equations(formula: &Formula) -> Result<()> {
     for equation in formula.equations() {
         writeln!(stdout, "{equation}")?;
     }
+    Ok(())
+}
+
+fn print_report(report: &impl serde::Serialize) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer_pretty(&mut stdout, report)?;
+    writeln!(stdout)?;
     Ok(())
 }
 
@@ -180,6 +213,36 @@ fn run(command: Command) -> Result<()> {
             write_rows(writer, output_format, formula.spec().outputs(), predictions)
         }
         Command::Inspect { model } => print_equations(&load_model(&model)?),
+        Command::Score {
+            model,
+            data,
+            input_format,
+        } => {
+            let formula = load_model(&model)?;
+            let format = Format::resolve(input_format, &data)?;
+            let report = learning::score(&formula, data_reader(&data)?, format)
+                .map_err(|error| format!("cannot score {}: {error}", data.display()))?;
+            print_report(&report)
+        }
+        Command::Suggest {
+            model,
+            train,
+            input_format,
+            validation,
+            validation_format,
+        } => {
+            let formula = load_model(&model)?;
+            let train_format = Format::resolve(input_format, &train)?;
+            let validation_format = Format::resolve(validation_format, &validation)?;
+            let report = learning::suggest(
+                formula.spec(),
+                BufReader::new(open(&train)?),
+                train_format,
+                BufReader::new(open(&validation)?),
+                validation_format,
+            )?;
+            print_report(&report)
+        }
     }
 }
 
@@ -191,6 +254,8 @@ fn main() -> ExitCode {
         Command::Extend { .. } => "Extend",
         Command::Evaluate { .. } => "Evaluate",
         Command::Inspect { .. } => "Inspect",
+        Command::Score { .. } => "Score",
+        Command::Suggest { .. } => "Suggest",
     };
     match run(command) {
         Ok(()) => ExitCode::SUCCESS,

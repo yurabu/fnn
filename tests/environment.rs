@@ -1,9 +1,138 @@
 use std::{
+    fmt::Write as _,
     fs,
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
+
+fn report(output: Output) -> serde_json::Value {
+    serde_json::from_str(&success(output)).unwrap()
+}
+
+#[test]
+fn cli_scores_each_output_and_rejects_empty_data() {
+    let dir = TestDir::new("score");
+    dir.write("train.csv", "x,y1,y2\n0,1,1\n1,3,4\n2,5,7\n");
+    success(cli(
+        &dir.0,
+        &[
+            "fit",
+            "--train",
+            "train.csv",
+            "--inputs",
+            "x",
+            "--outputs",
+            "y1,y2",
+            "--out",
+            "base.json",
+        ],
+    ));
+    dir.write(
+        "label.jsonl",
+        "{\"x\":3,\"y1\":6,\"y2\":10}\n{\"x\":4,\"y1\":6,\"y2\":15}\n",
+    );
+    let args = ["score", "--model", "base.json", "--data", "label.jsonl"];
+    let result = report(cli(&dir.0, &args));
+    assert_eq!(result["rows"], 2);
+    for (i, rmse, mae) in [(0, 5_f64.sqrt(), 2.0), (1, 2_f64.sqrt(), 1.0)] {
+        assert_eq!(result["outputs"][i]["output"], format!("y{}", i + 1));
+        assert!((result["outputs"][i]["rmse"].as_f64().unwrap() - rmse).abs() < 1e-12);
+        assert!((result["outputs"][i]["mae"].as_f64().unwrap() - mae).abs() < 1e-12);
+    }
+    dir.write("label.jsonl", "\n");
+    failure(cli(&dir.0, &args), "requires at least one labeled row");
+}
+
+#[test]
+fn cli_suggests_a_real_interaction_but_not_for_a_sufficient_baseline() {
+    let dir = TestDir::new("suggest");
+    let table = |shift: f64, interaction: bool| {
+        let mut csv = String::from("x,z,noise,binary,y\n");
+        for x in [-2.0 + shift, shift, 2.0 + shift] {
+            for z in [-1.0 - shift, -shift, 1.0 - shift] {
+                for noise in [-2, 0, 1] {
+                    for binary in [0, 1] {
+                        let mut y = 2.0 + x - z;
+                        if interaction {
+                            y += 3.0 * x * z;
+                        }
+                        writeln!(csv, "{x},{z},{noise},{binary},{y}").unwrap();
+                    }
+                }
+            }
+        }
+        csv
+    };
+    for interaction in [true, false] {
+        let model = if interaction {
+            "interact.json"
+        } else {
+            "linear.json"
+        };
+        dir.write("train.csv", &table(0.0, interaction));
+        dir.write("validation.csv", &table(0.5, interaction));
+        success(cli(
+            &dir.0,
+            &[
+                "fit",
+                "--train",
+                "train.csv",
+                "--inputs",
+                "x,z,noise,binary",
+                "--outputs",
+                "y",
+                "--out",
+                model,
+            ],
+        ));
+        let result = report(cli(
+            &dir.0,
+            &[
+                "suggest",
+                "--model",
+                model,
+                "--train",
+                "train.csv",
+                "--validation",
+                "validation.csv",
+            ],
+        ));
+        let candidates = result["candidates"].as_array().unwrap();
+        assert!(
+            !candidates
+                .iter()
+                .any(|trial| trial["product"] == "binary*binary")
+        );
+        if interaction {
+            assert_eq!(result["recommendation"], "x*z");
+            let trial = candidates
+                .iter()
+                .find(|trial| trial["product"] == "x*z")
+                .unwrap();
+            assert!(trial["relative_improvement"].as_f64().unwrap() > 0.99);
+            assert!(trial["validation"]["outputs"][0]["rmse"].as_f64().unwrap() < 1e-12);
+        } else {
+            assert!(result["recommendation"].is_null());
+        }
+    }
+    dir.write("validation.csv", &table(0.0, false));
+    failure(
+        cli(
+            &dir.0,
+            &[
+                "suggest",
+                "--model",
+                "linear.json",
+                "--train",
+                "train.csv",
+                "--validation",
+                "validation.csv",
+            ],
+        ),
+        "training and validation data must be separate",
+    );
+}
 
 const TRAIN: &str = "x,z,y1,y2
 -1,-1,5,2.625

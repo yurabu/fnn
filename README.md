@@ -17,6 +17,8 @@ formula-learning fit --train train.csv --inputs "x,z" --outputs "y1,y2" --out li
 formula-learning extend --model linear.json --train train.csv --product "x*z" --product "x*x" --out quadratic.json
 formula-learning inspect --model quadratic.json
 formula-learning evaluate --model quadratic.json --data holdout.tsv --out predictions.jsonl
+formula-learning score --model quadratic.json --data holdout.tsv
+formula-learning suggest --model linear.json --train train.csv --validation validation.csv
 ```
 
 - **`fit`** learns an intercept and one coefficient per input for each output.
@@ -25,6 +27,9 @@ formula-learning evaluate --model quadratic.json --data holdout.tsv --out predic
 - **`inspect`** prints equations from an existing model.
 - **`evaluate`** predicts from the saved model. It writes only predicted output
   columns, in input row order; it does not calculate metrics.
+- **`score`** reports row count, RMSE, and MAE per output as JSON on labeled data.
+- **`suggest`** reports baseline and candidate validation scores as JSON. It
+  refits the starting terms on the training file and never changes the model.
 - **`smoke`** checks fitting and replay on an embedded synthetic example. It
   requires no download.
 
@@ -63,11 +68,24 @@ is the dot product of its coefficients with the row's term values.
 With `N` rows, `P` terms and `K` outputs, fitting costs roughly
 `O(NP² + NPK)` time and `O(N(P+K))` memory; evaluation costs `O(PK)` per
 row after parsing. You need at least as many training rows as terms, and
-redundant or numerically singular terms are rejected. Terms are selected
-manually; there is no automatic feature search, regularization, or GPU backend.
-Keep holdout data separate when choosing terms, and shortlist products instead
-of expanding every pair. If repeated refits become expensive, profile term
-scoring and the solver separately before considering acceleration.
+redundant or numerically singular terms are rejected. There is no
+regularization or GPU backend.
+
+### Choosing terms
+
+`suggest` checks squares and pairwise products one at a time. On training
+data, it removes the part of each candidate already explained by the
+existing terms, skips redundant candidates, and ranks the rest by how well
+they explain the remaining prediction errors. It refits at most five
+candidates and recommends the best only if it reduces the sum of normalized
+validation RMSEs by at least 1%. It normalizes each output by its training
+standard deviation and excludes constant training outputs from selection.
+If the baseline's normalized error is effectively zero or no candidate
+meets the threshold, the recommendation is `null`.
+
+Use `extend` to accept a suggestion. Give `suggest` a separate validation
+set and keep the final test set untouched until you've chosen the model.
+For grouped or time-series data, preserve those boundaries in all splits.
 
 ## External benchmarks
 
@@ -91,8 +109,23 @@ formula-learning evaluate --model energy-extended.json --data energy-holdout.csv
 ```
 
 Drop redundant `X2` (`X2 = X3 + 2*X4`). Omit categorical codes `X6` and `X8`
-unless you encode them first. Compare the prediction rows with the holdout
-targets in the same order and report heating and cooling RMSE separately.
+unless you encode them first. Use `score` on the holdout to report heating
+and cooling RMSE separately.
+
+To reproduce the automatic suggestion example, split `energy-train.csv`
+again: reserve the geometries with `X1` equal to `0.69`, `0.79`, or `0.90`
+for `energy-validation.csv` (192 rows) and use the other 384 rows for
+`energy-search.csv`. The best candidate on this validation split was
+`X4*X7`, but its improvement was only 0.35%, so the command recommended
+keeping the baseline. After selecting a formula, refit it on all 576
+development rows and use `score` on `energy-holdout.csv`. Do not select
+terms on the holdout.
+
+```sh
+formula-learning fit --train energy-search.csv --inputs "X1,X3,X4,X5,X7" --outputs "Y1,Y2" --out energy-search.json
+formula-learning suggest --model energy-search.json --train energy-search.csv --validation energy-validation.csv
+formula-learning score --model energy-linear.json --data energy-holdout.csv
+```
 
 ### UCI Optical Recognition of Handwritten Digits
 

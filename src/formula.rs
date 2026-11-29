@@ -15,7 +15,7 @@ pub enum Term {
 }
 
 impl Term {
-    fn evaluate(self, inputs: &[f64]) -> f64 {
+    pub fn evaluate(self, inputs: &[f64]) -> f64 {
         match self {
             Self::Intercept => 1.0,
             Self::Input { index } => inputs[index],
@@ -86,6 +86,27 @@ impl FormulaSpec {
 
     pub fn term_count(&self) -> usize {
         self.terms.len()
+    }
+
+    pub fn product_candidates(&self) -> impl Iterator<Item = (Term, String)> + '_ {
+        (0..self.inputs.len()).flat_map(move |left| {
+            (left..self.inputs.len()).filter_map(move |right| {
+                let term = Term::Product { left, right };
+                let names = [&self.inputs[left], &self.inputs[right]];
+                if self.terms.contains(&term)
+                    || names
+                        .iter()
+                        .any(|name| name.contains('*') || name.trim() != *name)
+                {
+                    return None;
+                }
+                Some((term, format!("{}*{}", names[0], names[1])))
+            })
+        })
+    }
+
+    pub fn labeled_columns(&self) -> Vec<String> {
+        self.inputs.iter().chain(&self.outputs).cloned().collect()
     }
 
     fn validate(&self) -> Result<()> {
