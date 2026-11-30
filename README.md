@@ -131,6 +131,50 @@ observed range.
 No datasets are bundled. Download them separately and keep their attribution
 and license with any derived files.
 
+### Visual demos: concrete strength and mercury pressure
+
+#### Concrete: predicting strength for unseen recipes
+
+On **200 held-out measurements**, discovery reduced RMSE from **10.32 to
+8.14 MPa** and MAE from **8.00 to 6.16 MPa**. The seven ingredient quantities
+define a recipe; all measurements for a recipe stay in the same split.
+The upper panels show how the predicted strength changes with age for three
+test recipes, chosen by age coverage rather than fit quality. Below, points
+on the diagonal are exact predictions.
+
+![Strength versus age for three concrete recipes, followed by actual versus predicted strength for the linear and discovered models.](docs/images/concrete-demo.svg)
+
+Source: [Concrete Compressive Strength](https://doi.org/10.24432/C5PK67),
+I.-C. Yeh, UCI Machine Learning Repository (CC BY 4.0).
+
+#### Mercury: a better curve is not necessarily a physical law
+
+Adding `temperature*temperature` reduced test RMSE from **122.49 to
+79.83 mm Hg**. The open circles mark the **three held-out temperatures**;
+the lower panels show their signed errors on the same scale. This is a
+small interpolation example, not evidence that the quadratic extrapolates.
+
+![Mercury pressure versus temperature with linear and quadratic fits, and held-out residuals for both models.](docs/images/pressure-demo.svg)
+
+Source: [R's mercury vapor pressure dataset](https://stat.ethz.ch/R-manual/R-devel/library/datasets/html/pressure.html),
+via [Rdatasets](https://vincentarelbundock.github.io/Rdatasets/csv/datasets/pressure.csv).
+
+#### Reproduce the figures
+
+After installing the CLI, run the [demo script](examples/visualize.py) with
+Python 3 (standard library only). Choose a **new output directory** per run:
+
+```sh
+python examples/visualize.py concrete --out target/concrete-demo
+python examples/visualize.py pressure --out target/pressure-demo
+```
+
+Open `demo.svg` in each output directory. `--cli PATH` selects a local
+executable instead of the installed command. The script downloads the source
+CSV, writes the train/validation/test splits and both models, and records the
+source checksum, selected terms, stop reason, and test scores in `report.json`.
+Both curves and test predictions come from the Rust evaluator.
+
 ### UCI Energy Efficiency
 
 Download the [official CSV](https://archive.ics.uci.edu/static/public/242/data.csv)
