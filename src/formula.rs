@@ -133,7 +133,10 @@ impl FormulaSpec {
         Ok(())
     }
 
-    pub fn expand(&self, inputs: &[f64]) -> Result<Vec<f64>> {
+    pub fn term_values<'a>(
+        &'a self,
+        inputs: &'a [f64],
+    ) -> Result<impl Iterator<Item = Result<f64>> + 'a> {
         if inputs.len() != self.inputs.len() {
             return Err(format!(
                 "expected {} inputs, got {}",
@@ -142,19 +145,13 @@ impl FormulaSpec {
             )
             .into());
         }
-        self.terms
-            .iter()
-            .enumerate()
-            .map(|(index, term)| {
-                let value = term.evaluate(inputs);
-                if !value.is_finite() {
-                    return Err(
-                        format!("non-finite value for formula term at index {index}").into(),
-                    );
-                }
-                Ok(value)
-            })
-            .collect()
+        Ok(self.terms.iter().enumerate().map(|(index, term)| {
+            let value = term.evaluate(inputs);
+            if !value.is_finite() {
+                return Err(format!("non-finite value for formula term at index {index}").into());
+            }
+            Ok(value)
+        }))
     }
 }
 
@@ -212,7 +209,7 @@ impl Formula {
     }
 
     pub fn predict(&self, inputs: &[f64]) -> Result<Vec<f64>> {
-        let terms = self.spec.expand(inputs)?;
+        let terms = self.spec.term_values(inputs)?.collect::<Result<Vec<_>>>()?;
         self.spec
             .outputs
             .iter()

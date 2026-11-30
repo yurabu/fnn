@@ -22,13 +22,7 @@ pub fn run() -> Result<f64> {
     spec.add_product("x*z")?;
     let formula = learning::fit(spec, TRAIN.as_bytes(), Format::Csv)?;
     let replay = Formula::from_json(formula.to_json()?.as_bytes())?;
-    let columns: Vec<_> = replay
-        .spec()
-        .inputs()
-        .iter()
-        .chain(replay.spec().outputs())
-        .cloned()
-        .collect();
+    let columns = replay.spec().labeled_columns();
 
     let mut residual_sq = [0.0; 2];
     let mut target_sq = [0.0; 2];

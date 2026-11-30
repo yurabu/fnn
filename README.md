@@ -87,6 +87,45 @@ Use `extend` to accept a suggestion. Give `suggest` a separate validation
 set and keep the final test set untouched until you've chosen the model.
 For grouped or time-series data, preserve those boundaries in all splits.
 
+### Discovering a small formula
+
+```sh
+formula-learning discover --train train.csv --inputs "x,z" --outputs y --validation block1.csv --validation block2.csv --out discovered.json --target-rmse 0.25 --noise-sigma 0.20
+formula-learning inspect --model discovered.json
+formula-learning score --model discovered.json --data final-test.csv
+```
+
+`discover` starts with a linear fit and searches combinations of squares and
+pairwise products, not arbitrary functions. At each depth it shortlists up
+to five products per parent on training data and retains up to three distinct
+formulas for the next depth. `--max-added` caps depth (default 3). The saved
+model is fitted only on training rows. Provide at least two separate labeled
+validation blocks, split by group or time when appropriate. These are fixed
+validation blocks, not rotating cross-validation training folds. Keep them
+disjoint from training, each other, and the final test set.
+
+Blocks receive equal weight. Unless the explicit target is reached, a
+larger model must reduce mean normalized loss by at least 1%, and its
+paired mean improvement must exceed one estimated standard error across
+blocks (a simplicity heuristic, not a significance test). Loss is the sum
+of per-output RMSEs divided by training standard deviations; constant
+training targets are excluded from ranking. The JSON report distinguishes:
+
+- `target_accuracy_reached`: each output met its `--target-rmse` on **every**
+  validation block. Give one positive tolerance per output in original units.
+- `no_reliable_validation_improvement`: no shortlisted extension cleared
+  the selection rule, or no usable candidates remained.
+- `search_budget_exhausted`: the maximum number of added terms was reached.
+
+Both `--target-rmse` and `--noise-sigma` are optional comma-separated lists
+in output order. Supply sigma from independent measurements, not residuals
+of the model being judged. The report counts validation misses beyond three
+sigma; it never deletes them or uses this count to accept a model. It also
+reports signed mean residuals per block and flags persistent bias when all
+block means have the same sign and exceed half their block RMSE in magnitude.
+These diagnostics cannot prove a formula is the true function outside the
+observed range.
+
 ## External benchmarks
 
 No datasets are bundled. Download them separately and keep their attribution

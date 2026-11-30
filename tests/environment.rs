@@ -11,6 +11,115 @@ fn report(output: Output) -> serde_json::Value {
 }
 
 #[test]
+fn discover_selects_curvature_only_when_it_generalizes() {
+    let dir = TestDir::new("discover");
+    for (quadratic, out) in [(true, "quad.json"), (false, "line.json")] {
+        for (split, shift) in [
+            ("train.csv", 0.0),
+            ("a.csv", 0.125),
+            ("b.csv", -0.25),
+            ("test.csv", 0.375),
+        ] {
+            let mut data = String::from("x,y\n");
+            for i in -5..=5 {
+                let x = f64::from(i) + shift;
+                let clean = 2.0 + 0.5 * x + if quadratic { 1.5 * x * x } else { 0.0 };
+                for noise in [-0.125, 0.125] {
+                    writeln!(data, "{x},{}", clean + noise).unwrap();
+                }
+            }
+            dir.write(split, &data);
+        }
+        let args = [
+            "discover",
+            "--train",
+            "train.csv",
+            "--inputs",
+            "x",
+            "--outputs",
+            "y",
+            "--validation",
+            "a.csv",
+            "--validation",
+            "b.csv",
+            "--out",
+            out,
+        ];
+        let result = report(cli(&dir.0, &args));
+        let expected = if quadratic {
+            serde_json::json!(["x*x"])
+        } else {
+            serde_json::json!([])
+        };
+        assert_eq!(result["products"], expected);
+        assert_eq!(result["stop_reason"], "no_reliable_validation_improvement");
+        let test = report(cli(
+            &dir.0,
+            &["score", "--model", out, "--data", "test.csv"],
+        ));
+        assert!((test["outputs"][0]["rmse"].as_f64().unwrap() - 0.125).abs() < 1e-10);
+        if quadratic {
+            let mut options = args.to_vec();
+            *options.last_mut().unwrap() = "goal.json";
+            options.extend(["--target-rmse", "0.13", "--noise-sigma", "0.03"]);
+            let goal = report(cli(&dir.0, &options));
+            assert_eq!(goal["stop_reason"], "target_accuracy_reached");
+            assert_eq!(goal["products"], expected);
+            assert_eq!(goal["residuals"][0]["above_three_sigma"], 44);
+            options.truncate(args.len());
+            *options.last_mut().unwrap() = "budget.json";
+            options.extend(["--max-added", "0", "--target-rmse", "0.13"]);
+            let limited = report(cli(&dir.0, &options));
+            assert_eq!(limited["stop_reason"], "search_budget_exhausted");
+            assert_eq!(limited["products"], serde_json::json!([]));
+        }
+    }
+}
+
+#[test]
+fn discover_combines_two_products_and_checks_all_output_targets() {
+    let dir = TestDir::new("discover-pair");
+    for (name, shift) in [("train.csv", 0.0), ("a.csv", 0.1), ("b.csv", -0.1)] {
+        let mut data = String::from("x,z,y1,y2\n");
+        for i in -3..=3 {
+            for j in -3..=3 {
+                let x = f64::from(i) + shift;
+                let z = f64::from(j) - shift;
+                writeln!(data, "{x},{z},{},{}", x * x, x * z).unwrap();
+            }
+        }
+        dir.write(name, &data);
+    }
+    let result = report(cli(
+        &dir.0,
+        &[
+            "discover",
+            "--train",
+            "train.csv",
+            "--inputs",
+            "x,z",
+            "--outputs",
+            "y1,y2",
+            "--validation",
+            "a.csv",
+            "--validation",
+            "b.csv",
+            "--target-rmse",
+            "0.001,0.001",
+            "--out",
+            "selected.json",
+        ],
+    ));
+    assert_eq!(result["products"], serde_json::json!(["x*x", "x*z"]));
+    assert_eq!(result["stop_reason"], "target_accuracy_reached");
+    for block in result["validation_blocks"].as_array().unwrap() {
+        for output in block["outputs"].as_array().unwrap() {
+            assert!(output["rmse"].as_f64().unwrap() < 1e-10);
+        }
+    }
+}
+
+#[test]
 fn cli_scores_each_output_and_rejects_empty_data() {
     let dir = TestDir::new("score");
     dir.write("train.csv", "x,y1,y2\n0,1,1\n1,3,4\n2,5,7\n");

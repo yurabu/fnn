@@ -1,4 +1,5 @@
 mod data;
+mod discovery;
 mod formula;
 mod learning;
 mod smoke;
@@ -106,6 +107,29 @@ enum Command {
         #[arg(long, value_enum)]
         validation_format: Option<Format>,
     },
+    /// Search for a small quadratic formula; save the model and print a JSON report.
+    Discover {
+        #[command(flatten)]
+        training: Training,
+        #[arg(long, value_delimiter = ',', required = true)]
+        inputs: Vec<String>,
+        #[arg(long, value_delimiter = ',', required = true)]
+        outputs: Vec<String>,
+        /// Separate labeled validation block. Repeat at least twice.
+        #[arg(long, required = true)]
+        validation: Vec<PathBuf>,
+        #[arg(long, value_enum)]
+        validation_format: Option<Format>,
+        /// Maximum number of squares/products added beyond the linear model.
+        #[arg(long, default_value_t = 3)]
+        max_added: usize,
+        /// Optional RMSE goal per output, in original units and output order.
+        #[arg(long, value_delimiter = ',')]
+        target_rmse: Vec<f64>,
+        /// Independent noise SD per output; diagnostic only.
+        #[arg(long, value_delimiter = ',')]
+        noise_sigma: Vec<f64>,
+    },
 }
 
 fn open(path: &Path) -> Result<File> {
@@ -138,11 +162,16 @@ fn fit_and_save(spec: FormulaSpec, training: Training) -> Result<()> {
     let format = Format::resolve(input_format, &train)?;
     let formula = learning::fit(spec, data_reader(&train)?, format)
         .map_err(|error| format!("cannot fit {}: {error}", train.display()))?;
+    save(&formula, &out)?;
+    print_equations(&formula)
+}
+
+fn save(formula: &Formula, out: &Path) -> Result<()> {
     let json = formula.to_json()?;
-    new_file(&out)
+    new_file(out)
         .and_then(|mut file| writeln!(file, "{json}"))
         .map_err(|error| format!("cannot save new formula at {}: {error}", out.display()))?;
-    print_equations(&formula)
+    Ok(())
 }
 
 fn print_equations(formula: &Formula) -> Result<()> {
@@ -213,6 +242,38 @@ fn run(command: Command) -> Result<()> {
             write_rows(writer, output_format, formula.spec().outputs(), predictions)
         }
         Command::Inspect { model } => print_equations(&load_model(&model)?),
+        Command::Discover {
+            training,
+            inputs,
+            outputs,
+            validation,
+            validation_format,
+            max_added,
+            target_rmse,
+            noise_sigma,
+        } => {
+            let spec = FormulaSpec::linear(inputs, outputs)?;
+            let columns = spec.labeled_columns();
+            let read = |path: &Path, format| -> Result<Vec<Vec<f64>>> {
+                rows(data_reader(path)?, Format::resolve(format, path)?, &columns)?.collect()
+            };
+            let train = read(&training.train, training.input_format)?;
+            let mut blocks = Vec::new();
+            for path in validation {
+                if path == Path::new("-") {
+                    return Err("validation requires named files".into());
+                }
+                let block = read(&path, validation_format)?;
+                if block == train || blocks.contains(&block) {
+                    return Err("training and validation blocks must be separate".into());
+                }
+                blocks.push(block);
+            }
+            let (model, report) =
+                discovery::discover(spec, &train, &blocks, max_added, &target_rmse, &noise_sigma)?;
+            save(&model, &training.out)?;
+            print_report(&report)
+        }
         Command::Score {
             model,
             data,
@@ -256,6 +317,7 @@ fn main() -> ExitCode {
         Command::Inspect { .. } => "Inspect",
         Command::Score { .. } => "Score",
         Command::Suggest { .. } => "Suggest",
+        Command::Discover { .. } => "Discover",
     };
     match run(command) {
         Ok(()) => ExitCode::SUCCESS,

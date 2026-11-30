@@ -13,49 +13,61 @@ use crate::{
 
 pub fn fit(spec: FormulaSpec, data: impl BufRead, format: Format) -> Result<Formula> {
     let columns = spec.labeled_columns();
-    let (design, targets) = design_and_targets(&spec, rows(data, format, &columns)?)?;
+    let (design, targets) = {
+        let raw = rows(data, format, &columns)?.collect::<Result<Vec<_>>>()?;
+        (design_matrix(&spec, &raw)?, target_matrix(&spec, &raw))
+    };
     let qr = factor(&design)?;
     solve(spec, &qr, &targets)
 }
 
-fn design_and_targets(
-    spec: &FormulaSpec,
-    rows: impl Iterator<Item = Result<Vec<f64>>>,
-) -> Result<(Mat<f64>, Mat<f64>)> {
-    let expanded = rows
-        .enumerate()
-        .map(|(index, row)| {
-            let mut row = row?;
-            let targets = row.split_off(spec.inputs().len());
-            let terms = spec
-                .expand(&row)
-                .map_err(|error| format!("data row {}: {error}", index + 1))?;
-            Ok((terms, targets))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let design = Mat::from_fn(expanded.len(), spec.term_count(), |i, j| expanded[i].0[j]);
-    let targets = Mat::from_fn(expanded.len(), spec.outputs().len(), |i, j| {
-        expanded[i].1[j]
-    });
-    Ok((design, targets))
+pub(crate) fn design_matrix(spec: &FormulaSpec, rows: &[Vec<f64>]) -> Result<Mat<f64>> {
+    let mut design = Mat::zeros(rows.len(), spec.term_count());
+    for (i, row) in rows.iter().enumerate() {
+        for (j, value) in spec.term_values(&row[..spec.inputs().len()])?.enumerate() {
+            design[(i, j)] = value.map_err(|error| format!("data row {}: {error}", i + 1))?;
+        }
+    }
+    Ok(design)
 }
 
-fn factor(design: &Mat<f64>) -> Result<ColPivQr<f64>> {
+pub(crate) fn target_matrix(spec: &FormulaSpec, rows: &[Vec<f64>]) -> Mat<f64> {
+    Mat::from_fn(rows.len(), spec.outputs().len(), |i, j| {
+        rows[i][spec.inputs().len() + j]
+    })
+}
+
+pub(crate) fn factor_candidate(design: &Mat<f64>) -> Result<Option<ColPivQr<f64>>> {
     let (row_count, term_count) = design.shape();
     if row_count < term_count {
-        return Err(format!("need at least {term_count} training rows, got {row_count}").into());
+        return Ok(None);
     }
     let qr = design.col_piv_qr();
     let r = qr.R();
     // Pivoted QR places the largest column norm first; use it to scale the rank cutoff.
     let cutoff = r[(0, 0)].abs() * (f64::EPSILON * row_count as f64);
-    if (0..term_count).any(|i| !r[(i, i)].is_finite() || r[(i, i)].abs() <= cutoff) {
-        return Err("training design is rank deficient or numerically singular; remove redundant terms or supply richer data".into());
+    if (0..term_count).any(|i| !r[(i, i)].is_finite()) {
+        return Err("non-finite QR factor; check training input magnitudes".into());
     }
-    Ok(qr)
+    if (0..term_count).any(|i| r[(i, i)].abs() <= cutoff) {
+        return Ok(None);
+    }
+    Ok(Some(qr))
 }
 
-fn solve(spec: FormulaSpec, qr: &ColPivQr<f64>, targets: &Mat<f64>) -> Result<Formula> {
+pub(crate) fn factor(design: &Mat<f64>) -> Result<ColPivQr<f64>> {
+    if design.nrows() < design.ncols() {
+        return Err(format!(
+            "need at least {} training rows, got {}",
+            design.ncols(),
+            design.nrows()
+        )
+        .into());
+    }
+    factor_candidate(design)?.ok_or_else(|| "training design is rank deficient or numerically singular; remove redundant terms or supply richer data".into())
+}
+
+pub(crate) fn solve(spec: FormulaSpec, qr: &ColPivQr<f64>, targets: &Mat<f64>) -> Result<Formula> {
     let fit = qr.solve_lstsq(targets);
     let coefficients = (0..spec.outputs().len())
         .map(|output| {
@@ -67,17 +79,33 @@ fn solve(spec: FormulaSpec, qr: &ColPivQr<f64>, targets: &Mat<f64>) -> Result<Fo
     Formula::new(spec, coefficients)
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Metrics {
     output: String,
-    rmse: f64,
+    pub(crate) rmse: f64,
     mae: f64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Score {
     rows: usize,
-    outputs: Vec<Metrics>,
+    pub(crate) outputs: Vec<Metrics>,
+}
+
+impl Score {
+    pub(crate) fn normalized_loss(&self, scales: &[f64]) -> Result<f64> {
+        let loss: f64 = self
+            .outputs
+            .iter()
+            .zip(scales)
+            .filter(|(_, s)| **s > 0.0)
+            .map(|(metric, s)| metric.rmse / s)
+            .sum();
+        if !loss.is_finite() {
+            return Err("normalized validation error overflow".into());
+        }
+        Ok(loss)
+    }
 }
 
 pub fn score(formula: &Formula, data: impl BufRead, format: Format) -> Result<Score> {
@@ -85,13 +113,16 @@ pub fn score(formula: &Formula, data: impl BufRead, format: Format) -> Result<Sc
     score_rows(formula, rows(data, format, &columns)?)
 }
 
-fn score_rows(formula: &Formula, rows: impl Iterator<Item = Result<Vec<f64>>>) -> Result<Score> {
+pub(crate) fn score_rows<R: AsRef<[f64]>>(
+    formula: &Formula,
+    rows: impl Iterator<Item = Result<R>>,
+) -> Result<Score> {
     let spec = formula.spec();
     let mut sums = vec![(0.0, 0.0); spec.outputs().len()];
     let mut count = 0;
     for row in rows {
         let row = row?;
-        let (inputs, targets) = row.split_at(spec.inputs().len());
+        let (inputs, targets) = row.as_ref().split_at(spec.inputs().len());
         count += 1;
         let predictions = formula
             .predict(inputs)
@@ -157,102 +188,22 @@ pub fn suggest(
     if train == validation && !train.is_empty() {
         return Err("training and validation data must be separate".into());
     }
-    let (design, targets) = design_and_targets(spec, train.iter().cloned().map(Ok))?;
+    let design = design_matrix(spec, &train)?;
+    let targets = target_matrix(spec, &train);
     let qr = factor(&design)?;
     let baseline_model = solve(spec.clone(), &qr, &targets)?;
-    let baseline = score_rows(&baseline_model, validation.iter().cloned().map(Ok))?;
+    let baseline = score_rows(&baseline_model, validation.iter().map(Ok))?;
 
-    let mut residuals = vec![Vec::with_capacity(train.len()); spec.outputs().len()];
-    for row in &train {
-        let (inputs, targets) = row.split_at(spec.inputs().len());
-        for ((residual, prediction), target) in residuals
-            .iter_mut()
-            .zip(baseline_model.predict(inputs)?)
-            .zip(targets)
-        {
-            residual.push(target - prediction);
-        }
-    }
-    let scales: Vec<_> = (0..targets.ncols())
-        .map(|j| {
-            let mean = (0..train.len())
-                .map(|i| targets[(i, j)] / train.len() as f64)
-                .sum::<f64>();
-            if (1..train.len()).all(|i| targets[(i, j)] == targets[(0, j)]) {
-                return 0.0;
-            }
-            ((0..train.len())
-                .map(|i| (targets[(i, j)] - mean).powi(2) / train.len() as f64)
-                .sum::<f64>())
-            .sqrt()
-        })
-        .collect();
-    if scales.iter().any(|scale| !scale.is_finite()) {
-        return Err("training target scale overflow".into());
-    }
-
-    let mut shortlist = Vec::new();
-    if design.nrows() > design.ncols() && scales.iter().any(|&scale| scale > 0.0) {
-        for (term, product) in spec.product_candidates() {
-            let candidate = Mat::from_fn(train.len(), 1, |i, _| term.evaluate(&train[i]));
-            let norm = (0..train.len()).fold(0.0_f64, |norm, i| norm.hypot(candidate[(i, 0)]));
-            if !norm.is_finite() {
-                return Err(format!("non-finite training values for {product}").into());
-            }
-            if norm == 0.0 {
-                continue;
-            }
-            // Remove the part of the candidate already explained by the current design.
-            let projection = &design * qr.solve_lstsq(&candidate);
-            let remaining = |i| candidate[(i, 0)] - projection[(i, 0)];
-            let unique_norm = (0..train.len()).fold(0.0_f64, |norm, i| norm.hypot(remaining(i)));
-            if !unique_norm.is_finite() {
-                return Err(format!("non-finite projection for {product}").into());
-            }
-            if unique_norm <= (f64::EPSILON * train.len() as f64) * norm.max(qr.R()[(0, 0)].abs()) {
-                continue;
-            }
-            let strength = residuals
-                .iter()
-                .zip(&scales)
-                .filter(|(_, scale)| **scale > 0.0)
-                .map(|(residual, scale)| {
-                    residual
-                        .iter()
-                        .enumerate()
-                        .map(|(i, error)| (remaining(i) / unique_norm) * (error / scale))
-                        .sum::<f64>()
-                        .powi(2)
-                })
-                .sum::<f64>();
-            if !strength.is_finite() {
-                return Err(format!("non-finite residual score for {product}").into());
-            }
-            shortlist.push((product, strength));
-        }
-    }
-    shortlist.sort_by(|(a, x), (b, y)| y.total_cmp(x).then_with(|| a.cmp(b)));
-    let aggregate = |score: &Score| {
-        score
-            .outputs
-            .iter()
-            .zip(&scales)
-            .filter(|(_, scale)| **scale > 0.0)
-            .map(|(metrics, scale)| metrics.rmse / scale)
-            .sum::<f64>()
-    };
-    let baseline_error = aggregate(&baseline);
+    let scales = target_scales(&targets)?;
+    let shortlist = shortlist(&baseline_model, &train, &design, &qr, &scales)?;
+    let baseline_error = baseline.normalized_loss(&scales)?;
     let mut candidates = Vec::new();
-    for (product, _) in shortlist.into_iter().take(5) {
-        let mut extended = spec.clone();
-        extended.add_product(&product)?;
-        let (design, targets) = design_and_targets(&extended, train.iter().cloned().map(Ok))?;
-        let formula = solve(extended, &factor(&design)?, &targets)?;
-        let validation = score_rows(&formula, validation.iter().cloned().map(Ok))?;
-        let error = aggregate(&validation);
-        if !baseline_error.is_finite() || !error.is_finite() {
-            return Err("normalized validation error overflow".into());
-        }
+    for product in shortlist {
+        let Some(formula) = fit_extension(spec, &product, &train, &targets)? else {
+            continue;
+        };
+        let validation = score_rows(&formula, validation.iter().map(Ok))?;
+        let error = validation.normalized_loss(&scales)?;
         let relative_improvement =
             (baseline_error > 1e-12).then(|| (baseline_error - error) / baseline_error);
         if relative_improvement.is_some_and(|gain| !gain.is_finite()) {
@@ -275,4 +226,106 @@ pub fn suggest(
         candidates,
         recommendation,
     })
+}
+
+pub(crate) fn fit_extension(
+    spec: &FormulaSpec,
+    product: &str,
+    train: &[Vec<f64>],
+    targets: &Mat<f64>,
+) -> Result<Option<Formula>> {
+    let mut extended = spec.clone();
+    extended.add_product(product)?;
+    let design = design_matrix(&extended, train)?;
+    factor_candidate(&design)?
+        .map(|qr| solve(extended, &qr, targets))
+        .transpose()
+}
+
+pub(crate) fn target_scales(targets: &Mat<f64>) -> Result<Vec<f64>> {
+    let n = targets.nrows();
+    let scales: Vec<_> = (0..targets.ncols())
+        .map(|j| {
+            let mean = (0..n).map(|i| targets[(i, j)] / n as f64).sum::<f64>();
+            if (1..n).all(|i| targets[(i, j)] == targets[(0, j)]) {
+                return 0.0;
+            }
+            ((0..n)
+                .map(|i| (targets[(i, j)] - mean).powi(2) / n as f64)
+                .sum::<f64>())
+            .sqrt()
+        })
+        .collect();
+    if scales.iter().any(|scale| !scale.is_finite()) {
+        return Err("training target scale overflow".into());
+    }
+
+    Ok(scales)
+}
+
+pub(crate) fn shortlist(
+    model: &Formula,
+    train: &[Vec<f64>],
+    design: &Mat<f64>,
+    qr: &ColPivQr<f64>,
+    scales: &[f64],
+) -> Result<Vec<String>> {
+    let spec = model.spec();
+    let mut residuals = vec![Vec::with_capacity(train.len()); spec.outputs().len()];
+    for row in train {
+        let (inputs, targets) = row.split_at(spec.inputs().len());
+        for ((residual, prediction), target) in residuals
+            .iter_mut()
+            .zip(model.predict(inputs)?)
+            .zip(targets)
+        {
+            residual.push(target - prediction);
+        }
+    }
+    let mut shortlist = Vec::new();
+    if design.nrows() > design.ncols() && scales.iter().any(|&scale| scale > 0.0) {
+        for (term, product) in spec.product_candidates() {
+            let candidate = Mat::from_fn(train.len(), 1, |i, _| term.evaluate(&train[i]));
+            let norm = (0..train.len()).fold(0.0_f64, |norm, i| norm.hypot(candidate[(i, 0)]));
+            if !norm.is_finite() {
+                return Err(format!("non-finite training values for {product}").into());
+            }
+            if norm == 0.0 {
+                continue;
+            }
+            // Remove the part of the candidate already explained by the current design.
+            let projection = design * qr.solve_lstsq(&candidate);
+            let remaining = |i| candidate[(i, 0)] - projection[(i, 0)];
+            let unique_norm = (0..train.len()).fold(0.0_f64, |norm, i| norm.hypot(remaining(i)));
+            if !unique_norm.is_finite() {
+                return Err(format!("non-finite projection for {product}").into());
+            }
+            if unique_norm <= (f64::EPSILON * train.len() as f64) * norm.max(qr.R()[(0, 0)].abs()) {
+                continue;
+            }
+            let strength = residuals
+                .iter()
+                .zip(scales)
+                .filter(|(_, scale)| **scale > 0.0)
+                .map(|(residual, scale)| {
+                    residual
+                        .iter()
+                        .enumerate()
+                        .map(|(i, error)| (remaining(i) / unique_norm) * (error / scale))
+                        .sum::<f64>()
+                        .powi(2)
+                })
+                .sum::<f64>();
+            if !strength.is_finite() {
+                return Err(format!("non-finite residual score for {product}").into());
+            }
+            shortlist.push((product, strength));
+        }
+    }
+    shortlist.sort_by(|(a, x), (b, y)| y.total_cmp(x).then_with(|| a.cmp(b)));
+    Ok(shortlist
+        .into_iter()
+        .take(5)
+        .map(|(product, _)| product)
+        .collect())
 }
