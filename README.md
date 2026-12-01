@@ -4,6 +4,10 @@
 multiple inputs and outputs and saves models that can predict without the
 original training data.
 
+Start with the [research spec](specs/formula-learning.md) for the question,
+the behavior a solution must demonstrate, and how to judge an experiment.
+Use this README to run the current implementation.
+
 ```sh
 cargo install --path . --locked
 formula-learning --help
